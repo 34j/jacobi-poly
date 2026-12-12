@@ -33,6 +33,13 @@ dependencies = [
   "typer>=0.21",
   "types-array-api>=1.2",
 ]
+optional-dependencies.cuda = [
+  """\
+  numba-cuda-mlir[cu13]>=0.6.1; (platform_machine=='aarch64' and sys_platform=='linux') or (platform_machine=='x86_64' \
+  and sys_platform=='linux') or (platform_machine=='AMD64' and sys_platform=='win32') or (platform_machine=='ARM64' \
+  and sys_platform=='win32')\
+  """,
+]
 optional-dependencies.triplet = [
   "py3nj>=0.2.1; sys_platform!='darwin'",
 ]
@@ -54,7 +61,11 @@ docs = [
   "packaging-34j[docs]",
 ]
 cuda = [
-  "numba-cuda[cu13]>=0.19",
+  """\
+  numba-cuda-mlir[cu13]>=0.6.1; (platform_machine=='aarch64' and sys_platform=='linux') or (platform_machine=='x86_64' \
+  and sys_platform=='linux') or (platform_machine=='AMD64' and sys_platform=='win32') or (platform_machine=='ARM64' \
+  and sys_platform=='win32')\
+  """,
 ]
 
 [tool.ruff]

@@ -1,73 +1,39 @@
-from typing import Any
+from importlib import import_module
+from typing import Any, cast
 
-import numba
 import numpy as np
 from array_api._2024_12 import Array
 from array_api_compat import array_namespace
-from numba import complex64, complex128, float32, float64
-from numba.cuda import as_cuda_array
-from numba.cuda.cudadrv.error import CudaSupportError
+from numba import njit, prange
 
+from ._kernels import _build_jacobi
 from ._lgamma import binom, lgamma
 
 _CHEBYSHEV_DIMENSION = 2
+_CUDA_THREADS = 128
+
+_jacobi_cpu = _build_jacobi(njit(fastmath=False))
 
 
-def _jacobi(
-    x: Any,
-    alpha: Any,
-    beta: Any,
-    out: np.ndarray[tuple[int], np.dtype[np.floating[Any]]],
-    _: Any,
-    /,
-) -> None:
-    # Compute the first two polynomials
-    # https://en.wikipedia.org/wiki/Jacobi_polynomials#Special_cases
-    n_end = out.shape[0]
-    if n_end > 0:
-        out[0] = 1.0
-    if n_end > 1:
-        out[1] = (alpha + 1) + (alpha + beta + 2) * (x - 1) / 2
-
-    # Use recurrence relation to compute the rest
-    # https://en.wikipedia.org/wiki/Jacobi_polynomials#Recurrence_relations
-    for n in range(2, n_end):
-        a = n + alpha
-        b = n + beta
-        c = a + b
-        d = (c - 1) * (c * (c - 2) * x + (a - b) * (c - 2 * n)) * out[n - 1] - 2 * (a - 1) * (
-            b - 1
-        ) * c * out[n - 2]
-        out[n] = d / (2 * n * (c - n) * (c - 2))
+@njit(fastmath=False, parallel=True, cache=True)
+def _jacobi_batch_cpu(x: Any, alpha: Any, beta: Any, out: Any) -> None:
+    for row in prange(x.shape[0]):
+        _jacobi_cpu(x[row], alpha[row], beta[row], out[row])
 
 
-_numba_args = (
-    [
-        (float32, float32, float32, float32[:], float32),
-        (float64, float64, float64, float64[:], float64),
-        (complex64, float32, float32, complex64[:], complex64),
-        (complex128, float64, float64, complex128[:], complex128),
-        (float32, complex64, complex64, complex64[:], complex64),
-        (float64, complex128, complex128, complex128[:], complex128),
-        (complex64, complex64, complex64, complex64[:], complex64),
-        (complex128, complex128, complex128, complex128[:], complex128),
-    ],
-    "(),(),(),(n)->()",
-)
-_jacobi_parallel = numba.guvectorize(*_numba_args, target="parallel", fastmath=True, cache=True)(
-    _jacobi
-)
+def _get_cuda_mod() -> Any:
+    return cast("Any", import_module("._cuda", __package__))
 
-try:
-    _jacobi_cuda = numba.guvectorize(*_numba_args, target="cuda")(_jacobi)
-except CudaSupportError:
-    # warnings.warn(
-    #     "Numba CUDA support is not available. "
-    #     "Falling back to array API implementation.",
-    #     UserWarning,
-    #     stacklevel=2,
-    # )
-    _jacobi_cuda = _jacobi
+
+def _contiguous_1d(xp: Any, arr: Any, dtype: Any) -> Any:
+    arr = xp.reshape(arr, (-1,))
+    if arr.dtype != dtype:
+        arr = xp.astype(arr, dtype)
+    if hasattr(arr, "contiguous"):
+        return arr.contiguous()
+    if not getattr(arr, "flags", None) or not arr.flags.c_contiguous:
+        return xp.asarray(arr, copy=True)
+    return arr
 
 
 def jacobi_all(
@@ -102,18 +68,28 @@ def jacobi_all(
     xp = array_namespace(x, alpha, beta)
     x, alpha, beta = xp.broadcast_arrays(x, alpha, beta)
     shape = x.shape
-    x, alpha, beta = xp.reshape(x, (-1,)), xp.reshape(alpha, (-1,)), xp.reshape(beta, (-1,))
-    dtype = xp.result_type(x, alpha, beta)
-    out = xp.empty((*x.shape, n_end), dtype=dtype, device=x.device)
-    if "cuda" in str(x.device):
-        x = as_cuda_array(x)
-        alpha = as_cuda_array(alpha)
-        beta = as_cuda_array(beta)
-        out = as_cuda_array(out)
-        _jacobi_cuda(x, alpha, beta, out)
-    else:
-        _jacobi_parallel(x, alpha, beta, out)
-    out = xp.asarray(out)
+    dtype = xp.result_type(x, alpha, beta, xp.float32)
+    x_1d = _contiguous_1d(xp, x, dtype)
+    alpha_1d = _contiguous_1d(xp, alpha, dtype)
+    beta_1d = _contiguous_1d(xp, beta, dtype)
+    batch_size = x_1d.shape[0]
+    out = xp.empty((batch_size, n_end), dtype=dtype, device=x.device)
+    if batch_size > 0 and n_end > 0:
+        if "cuda" in str(x.device).lower():
+            cm = _get_cuda_mod()
+            cuda = cm.cuda
+            blocks = (batch_size + _CUDA_THREADS - 1) // _CUDA_THREADS
+            cm.jacobi_batch_cuda[blocks, _CUDA_THREADS](
+                cuda.as_cuda_array(x_1d),
+                cuda.as_cuda_array(alpha_1d),
+                cuda.as_cuda_array(beta_1d),
+                cuda.as_cuda_array(out),
+            )
+            cuda.synchronize()
+        else:
+            _jacobi_batch_cpu(
+                np.asarray(x_1d), np.asarray(alpha_1d), np.asarray(beta_1d), np.asarray(out)
+            )
     return xp.reshape(out, (*shape, n_end))
 
 
